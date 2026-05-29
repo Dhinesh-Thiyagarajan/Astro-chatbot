@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import date
 from typing import Any, Dict, Literal
 
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from google.api_core.exceptions import ResourceExhausted
+
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_ollama import ChatOllama
+from langgraph.prebuilt import ToolNode as LGToolNode
 
 from app.config import settings
 from app.graph.state import AgentState
@@ -33,12 +40,34 @@ TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
 # ── LLM instances ─────────────────────────────────────────────────────────────
 def _make_llm(tools=None):
-    llm = ChatOpenAI(
-        model=settings.openai_model,
-        api_key=settings.openai_api_key,
-        temperature=0.7,
-        streaming=True,
-    )
+    """Build the LLM — Ollama (local) > Gemini > OpenAI."""
+    provider = settings.llm_provider
+
+    if provider == "ollama":
+        llm = ChatOllama(
+            model=settings.ollama_model,
+            base_url=settings.ollama_base_url,
+            temperature=0.7,
+            num_ctx=8192,
+        )
+    elif provider == "gemini":
+        llm = ChatGoogleGenerativeAI(
+            model=settings.gemini_model,
+            google_api_key=settings.google_api_key,
+            temperature=0.7,
+            streaming=True,
+            convert_system_message_to_human=True,
+            max_retries=6,
+            request_timeout=120,
+        )
+    else:
+        llm = ChatOpenAI(
+            model=settings.openai_model,
+            api_key=settings.openai_api_key,
+            temperature=0.7,
+            streaming=True,
+        )
+
     if tools:
         return llm.bind_tools(tools)
     return llm
@@ -68,24 +97,30 @@ Always call tools before interpreting — never invent planetary positions.
 """
 
 CHART_SYSTEM = SYSTEM_PROMPT_BASE + """
-The user wants their birth chart computed. 
-Steps:
-1. If you don't have coordinates yet, call geocode_place with their birth place.
-2. Call compute_birth_chart with the coordinates and birth date/time.
+The user wants their birth chart computed. Their birth details are already provided in the context above.
+Steps — execute immediately without asking the user for information they already gave:
+1. Call geocode_place with their birth place to get coordinates and timezone.
+2. Call compute_birth_chart with those coordinates and their birth date/time.
 3. Call knowledge_lookup to ground your interpretation.
 4. Provide a warm, insightful reading of their chart.
+IMPORTANT: Never ask for birth details that are already shown in the context.
 """
 
 HOROSCOPE_SYSTEM = SYSTEM_PROMPT_BASE + """
 The user wants to know about current planetary energy or their daily horoscope.
-Steps:
-1. If you have their natal chart, call get_daily_transits with today's date and their natal planets.
-2. Call knowledge_lookup for relevant transit interpretations.
-3. Provide a warm, grounded reading of the current energy for them.
+Their birth details are already provided in the context above.
+Steps — execute immediately without asking the user for information they already gave:
+1. If coordinates are not yet resolved, call geocode_place first.
+2. If chart is not yet computed, call compute_birth_chart.
+3. Call get_daily_transits with today's date and their natal planets.
+4. Call knowledge_lookup for relevant transit interpretations.
+5. Provide a warm, grounded reading of the current energy for them.
+IMPORTANT: Never ask for birth details that are already shown in the context.
 """
 
 QA_SYSTEM = SYSTEM_PROMPT_BASE + """
 The user has a general astrology question.
+If birth details are shown in the context above, use them — do not ask for them again.
 Use knowledge_lookup to ground your answer in the reference material.
 Be warm, clear, and educational.
 """
@@ -134,6 +169,18 @@ def router_node(state: AgentState) -> AgentState:
 
 
 # ── Reasoning nodes ────────────────────────────────────────────────────────────
+def _invoke_with_retry(llm, messages):
+    """Invoke LLM with exponential backoff on 429 rate limit errors."""
+    for attempt in range(6):
+        try:
+            return llm.invoke(messages)
+        except ResourceExhausted as e:
+            wait = min(30 * (2 ** attempt), 120)
+            logger.warning("Rate limited (attempt %d/6), waiting %ds: %s", attempt + 1, wait, str(e)[:80])
+            time.sleep(wait)
+    raise RuntimeError("LLM rate limit exceeded after 6 retries")
+
+
 def _reasoning_node(state: AgentState, system_prompt: str) -> AgentState:
     """Generic reasoning node: calls LLM with tools bound."""
     step_count = state.get("step_count", 0)
@@ -147,18 +194,27 @@ def _reasoning_node(state: AgentState, system_prompt: str) -> AgentState:
 
     llm = _make_llm(tools=ALL_TOOLS)
     today = date.today().isoformat()
-    system = SystemMessage(content=system_prompt.format(today=today))
+    system_text = system_prompt.format(today=today)
 
-    # Build context message if we have chart data
+    # Build context about known birth details / chart
     context_parts = []
     if state.get("birth_details"):
         bd = state["birth_details"]
-        context_parts.append(
-            f"User birth details: {bd.get('date', 'unknown')} at {bd.get('time', 'unknown')}, "
-            f"{bd.get('place', 'unknown')} "
-            f"(lat: {bd.get('latitude', '?')}, lon: {bd.get('longitude', '?')}, "
-            f"tz: {bd.get('timezone', '?')})"
-        )
+        has_coords = bd.get("latitude") and bd.get("longitude")
+        if has_coords:
+            context_parts.append(
+                f"KNOWN BIRTH DETAILS (already provided by user — DO NOT ask again):\n"
+                f"  Date: {bd.get('date')}, Time: {bd.get('time', 'unknown')}, "
+                f"Place: {bd.get('place')} "
+                f"(lat: {bd.get('latitude')}, lon: {bd.get('longitude')}, tz: {bd.get('timezone')})"
+            )
+        else:
+            context_parts.append(
+                f"KNOWN BIRTH DETAILS (already provided by user — DO NOT ask again):\n"
+                f"  Date: {bd.get('date')}, Time: {bd.get('time', 'unknown')}, "
+                f"Place: {bd.get('place')}\n"
+                f"  Coordinates not yet resolved — call geocode_place('{bd.get('place')}') first."
+            )
     if state.get("chart_data"):
         cd = state["chart_data"]
         planets_summary = ", ".join(
@@ -167,16 +223,32 @@ def _reasoning_node(state: AgentState, system_prompt: str) -> AgentState:
             if isinstance(d, dict) and "sign" in d
         )
         context_parts.append(
-            f"Natal chart: ASC {cd.get('ascendant', '?')}, MC {cd.get('midheaven', '?')}. "
-            f"Planets: {planets_summary}"
+            f"NATAL CHART (already computed — use this data directly):\n"
+            f"  ASC {cd.get('ascendant')}, MC {cd.get('midheaven')}.\n"
+            f"  Planets: {planets_summary}"
         )
 
-    messages_to_send = [system]
-    if context_parts:
-        messages_to_send.append(SystemMessage(content="\n".join(context_parts)))
-    messages_to_send.extend(state["messages"])
+    # Ollama + OpenAI support SystemMessage natively
+    # Gemini needs system prompt merged into HumanMessage
+    if settings.llm_provider == "gemini":
+        prefix = system_text
+        if context_parts:
+            prefix += "\n\n" + "\n".join(context_parts)
+        conversation = list(state["messages"])
+        if conversation and isinstance(conversation[0], HumanMessage):
+            first = conversation[0]
+            conversation[0] = HumanMessage(content=f"[Context]\n{prefix}\n\n[User]\n{first.content}")
+            messages_to_send = conversation
+        else:
+            messages_to_send = [HumanMessage(content=prefix)] + list(state["messages"])
+    else:
+        system = SystemMessage(content=system_text)
+        messages_to_send = [system]
+        if context_parts:
+            messages_to_send.append(SystemMessage(content="\n".join(context_parts)))
+        messages_to_send.extend(state["messages"])
 
-    response = llm.invoke(messages_to_send)
+    response = _invoke_with_retry(llm, messages_to_send)
 
     return {
         **state,
@@ -216,61 +288,57 @@ def off_topic_node(state: AgentState) -> AgentState:
 
 
 # ── Tool execution node ────────────────────────────────────────────────────────
+# Use LangGraph's built-in ToolNode — it handles Gemini thought_signature automatically
+_lg_tool_node = LGToolNode(ALL_TOOLS)
+
+
 def tool_node(state: AgentState) -> AgentState:
-    """Execute tool calls from the last AI message and return results."""
+    """Execute tool calls using LangGraph's ToolNode (handles Gemini thought signatures)."""
     messages = state["messages"]
     last_ai = messages[-1] if messages else None
 
     if not isinstance(last_ai, AIMessage) or not last_ai.tool_calls:
         return state
 
+    # Run LangGraph's ToolNode — returns {"messages": [ToolMessage, ...]}
+    tool_result = _lg_tool_node.invoke({"messages": list(state["messages"])})
+    new_tool_messages = tool_result.get("messages", [])
+
+    # Update cached state from tool results
     tool_outputs = list(state.get("tool_outputs") or [])
-    new_messages = []
     updated_birth_details = dict(state.get("birth_details") or {})
     updated_chart_data = dict(state.get("chart_data") or {})
 
     for tc in last_ai.tool_calls:
         tool_name = tc["name"]
         tool_args = tc["args"]
-        tool_id = tc["id"]
+        # Find matching ToolMessage
+        result = {}
+        for tm in new_tool_messages:
+            if isinstance(tm, ToolMessage) and tm.tool_call_id == tc["id"]:
+                try:
+                    result = json.loads(tm.content)
+                except Exception:
+                    result = {"raw": tm.content}
+                break
 
-        logger.info("Executing tool: %s with args: %s", tool_name, tool_args)
+        logger.info("Tool %s result keys: %s", tool_name, list(result.keys()) if isinstance(result, dict) else "raw")
 
-        tool_fn = TOOLS_BY_NAME.get(tool_name)
-        if tool_fn is None:
-            result = {"error": f"Unknown tool: {tool_name}"}
-        else:
-            try:
-                result = tool_fn.invoke(tool_args)
-            except Exception as e:
-                logger.error("Tool %s failed: %s", tool_name, e)
-                result = {"error": str(e)}
-
-        # Cache geocode results into birth_details
-        if tool_name == "geocode_place" and "error" not in result:
+        if tool_name == "geocode_place" and isinstance(result, dict) and "error" not in result:
             updated_birth_details.update({
                 "latitude": result.get("latitude"),
                 "longitude": result.get("longitude"),
                 "timezone": result.get("timezone"),
             })
 
-        # Cache chart data
-        if tool_name == "compute_birth_chart" and "error" not in result:
+        if tool_name == "compute_birth_chart" and isinstance(result, dict) and "error" not in result:
             updated_chart_data = result
 
         tool_outputs.append({"tool": tool_name, "args": tool_args, "result": result})
 
-        new_messages.append(
-            ToolMessage(
-                content=json.dumps(result, default=str),
-                tool_call_id=tool_id,
-                name=tool_name,
-            )
-        )
-
     return {
         **state,
-        "messages": state["messages"] + new_messages,
+        "messages": state["messages"] + new_tool_messages,
         "tool_outputs": tool_outputs,
         "birth_details": updated_birth_details if updated_birth_details else state.get("birth_details"),
         "chart_data": updated_chart_data if updated_chart_data else state.get("chart_data"),

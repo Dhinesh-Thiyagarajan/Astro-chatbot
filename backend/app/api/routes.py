@@ -161,8 +161,7 @@ async def chat_stream(body: ChatRequest):
     async def generate():
         graph = get_graph()
         full_response = ""
-        tool_calls_seen = set()
-        # We'll collect the final state from the graph's output events
+        tool_calls_seen: set = set()
         final_state_holder: list = []
 
         try:
@@ -174,9 +173,19 @@ async def chat_stream(body: ChatRequest):
                 if kind == "on_chat_model_stream":
                     chunk = data.get("chunk")
                     if chunk and hasattr(chunk, "content") and chunk.content:
-                        token = chunk.content
-                        full_response += token
-                        yield _sse_event("token", {"text": token})
+                        # Filter out thinking tokens (Gemini returns these as separate chunks)
+                        content = chunk.content
+                        if isinstance(content, list):
+                            # Gemini sometimes returns list of parts
+                            for part in content:
+                                if isinstance(part, dict) and part.get("type") == "text":
+                                    token = part.get("text", "")
+                                    if token:
+                                        full_response += token
+                                        yield _sse_event("token", {"text": token})
+                        elif isinstance(content, str) and content:
+                            full_response += content
+                            yield _sse_event("token", {"text": content})
 
                 elif kind == "on_tool_start":
                     run_id = event.get("run_id", "")
@@ -198,20 +207,16 @@ async def chat_stream(body: ChatRequest):
                             "output_preview": output_str,
                         })
 
-                # Capture final graph output to persist state without a second invocation
                 elif kind == "on_chain_end" and name == "LangGraph":
                     output_data = data.get("output")
                     if isinstance(output_data, dict) and "messages" in output_data:
                         final_state_holder.append(output_data)
 
-            # Persist the final state (from streaming, no second invocation needed)
+            # Persist state — no second invocation
             if final_state_holder:
-                # Merge streamed state back into session
-                final_output = final_state_holder[-1]
-                merged = {**state, **final_output}
+                merged = {**state, **final_state_holder[-1]}
                 update_session(body.session_id, merged)
             else:
-                # Fallback: update with what we have (messages already appended)
                 update_session(body.session_id, state)
 
             yield _sse_event("done", {"full_response": full_response})

@@ -58,8 +58,13 @@ def get_or_create_session(session_id: str, birth_details: Optional[dict] = None)
             step_count=0,
         )
     elif birth_details:
-        # Update birth details if provided
-        _sessions[session_id]["birth_details"] = birth_details
+        # Merge new birth details — preserve existing resolved coords/timezone
+        existing = dict(_sessions[session_id].get("birth_details") or {})
+        # Only update fields that are actually provided (non-None)
+        for k, v in birth_details.items():
+            if v is not None:
+                existing[k] = v
+        _sessions[session_id]["birth_details"] = existing
     return _sessions[session_id]
 
 
