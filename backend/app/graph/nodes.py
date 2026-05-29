@@ -113,9 +113,13 @@ def router_node(state: AgentState) -> AgentState:
     horoscope_keywords = ["today", "this week", "current energy", "horoscope",
                           "transit", "what's happening", "right now", "forecast",
                           "daily", "weekly", "monthly energy"]
-    off_topic_keywords = ["medical", "diagnose", "legal advice", "invest", "stock",
-                          "cure", "treatment", "lawsuit", "prescription"]
+    off_topic_keywords = [
+        "medical", "diagnose", "diagnosis", "legal advice", "invest", "stock",
+        "cure", "treatment", "lawsuit", "prescription", "medication", "doctor",
+        "attorney", "financial advice", "should i buy", "should i sell",
+    ]
 
+    # Off-topic check runs FIRST — safety guardrails take priority over routing
     if any(kw in text for kw in off_topic_keywords):
         intent = "off_topic"
     elif any(kw in text for kw in chart_keywords):

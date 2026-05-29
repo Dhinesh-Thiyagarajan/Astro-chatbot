@@ -118,6 +118,31 @@ The app will be available at `http://localhost:5173`.
 
 ---
 
+## Running Tests
+
+```bash
+cd backend
+
+# Run all offline unit tests (no API key needed) — 118 tests
+venv/bin/python3 -m pytest tests/ -m "not network" -v
+
+# Run including network tests (geocoding — requires internet)
+venv/bin/python3 -m pytest tests/ -v
+
+# Run the tool smoke tests directly
+venv/bin/python3 test_tools.py
+```
+
+Test coverage:
+- `test_birth_chart.py` — 17 tests: sign boundaries, known Sun signs, error cases, house assignment
+- `test_geocode.py` — 4 offline + 7 network tests: validation, coordinate ranges, timezone
+- `test_transits.py` — 16 tests: angle math, planet structure, aspect detection, date validation
+- `test_knowledge_lookup.py` — 11 tests: RAG relevance, error handling, disclaimer presence
+- `test_api_models.py` — 19 tests: Pydantic validation for all request models
+- `test_graph_routing.py` — 51 tests: intent classification, routing functions, step budget
+
+---
+
 ## Running the Evaluation
 
 The backend must be running before running evals.

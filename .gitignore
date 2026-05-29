@@ -11,8 +11,9 @@ backend/.env
 frontend/node_modules/
 frontend/dist/
 
-# Eval results (keep scorecard log, ignore large JSON dumps)
+# Eval results — keep scorecard log, ignore large per-run JSON
 evals/results/eval_results_*.json
+# Keep scorecard_log.csv tracked
 
 # OS
 .DS_Store

@@ -1,0 +1,2 @@
+run_timestamp,total_cases,ok_count,failure_rate,latency_p50,latency_p95,deterministic_pass_rate,avg_judge_score,judge_tokens
+20260529_094408,30,3,0.9,0.01,1.87,0.1,N/A,0
