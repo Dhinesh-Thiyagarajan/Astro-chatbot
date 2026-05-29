@@ -1,0 +1,23 @@
+# Python
+backend/venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+backend/.env
+*.egg-info/
+.pytest_cache/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Eval results (keep scorecard log, ignore large JSON dumps)
+evals/results/eval_results_*.json
+
+# OS
+.DS_Store
+*.swp
+
+# IDE
+.vscode/settings.json
+.idea/
